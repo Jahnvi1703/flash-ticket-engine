@@ -13,11 +13,7 @@ const redisOptions = {
   connectTimeout: 20000, // 20s
 };
 
-// Only the worker needs a dedicated blocking connection
-const emailWorkerRedis = new Redis(redisUrl, redisOptions);
-emailWorkerRedis.on("error", (err) => console.error("[EMAIL WORKER REDIS ERROR]", err.message));
-
-// Producer Queue shares the primary non-blocking client
+// Producer Queue always loads (used by API routes and ticketWorker to enqueue emails)
 export const emailQueue = new Queue("flash-email-notifications", {
   connection: redis,
   defaultJobOptions: {
@@ -28,50 +24,67 @@ export const emailQueue = new Queue("flash-email-notifications", {
   },
 });
 
-export const emailWorker = new Worker(
-  "flash-email-notifications",
-  async (job) => {
-    if (job.name === "booking-confirmation") {
-      const { email, eventName } = job.data;
-      await sendBookingEmail(email, eventName);
-      console.log(`[EMAIL SENT] Booking confirmation to ${email}`);
-    }
+// Only initialize the blocking Redis socket and Email Worker when RUN_WORKER !== "false"
+export let emailWorker = null;
 
-    if (job.name === "event-update") {
-      const { eventId, eventName } = job.data;
+if (process.env.RUN_WORKER !== "false") {
+  const emailWorkerRedis = new Redis(redisUrl, redisOptions);
+  emailWorkerRedis.on("error", (err) =>
+    console.error("[EMAIL WORKER REDIS ERROR]", err.message)
+  );
 
-      const tickets = await prisma.ticket.findMany({
-        where: { eventId },
-        include: { customer: { select: { email: true } } },
-      });
+  emailWorker = new Worker(
+    "flash-email-notifications",
+    async (job) => {
+      if (job.name === "booking-confirmation") {
+        const { email, eventName } = job.data;
+        await sendBookingEmail(email, eventName);
+        console.log(`[EMAIL SENT] Booking confirmation to ${email}`);
+      }
 
-      const uniqueEmails = [
-        ...new Set(tickets.map((t) => t.customer?.email).filter(Boolean)),
-      ];
+      if (job.name === "event-update") {
+        const { eventId, eventName } = job.data;
 
-      console.log(`[EMAIL BROADCAST] Dispatching updates for '${eventName}' to ${uniqueEmails.length} attendees.`);
+        const tickets = await prisma.ticket.findMany({
+          where: { eventId },
+          include: { customer: { select: { email: true } } },
+        });
 
-      for (const email of uniqueEmails) {
-        try {
-          await sendEventUpdateEmail(email, eventName);
-          console.log(`[EMAIL SENT] Event update to ${email}`);
-        } catch (err) {
-          console.error(`[EMAIL ERROR] Failed to send update to ${email}:`, err.message);
+        const uniqueEmails = [
+          ...new Set(tickets.map((t) => t.customer?.email).filter(Boolean)),
+        ];
+
+        console.log(
+          `[EMAIL BROADCAST] Dispatching updates for '${eventName}' to ${uniqueEmails.length} attendees.`
+        );
+
+        for (const email of uniqueEmails) {
+          try {
+            await sendEventUpdateEmail(email, eventName);
+            console.log(`[EMAIL SENT] Event update to ${email}`);
+          } catch (err) {
+            console.error(
+              `[EMAIL ERROR] Failed to send update to ${email}:`,
+              err.message
+            );
+          }
         }
       }
-    }
-  },
-  {
-    connection: emailWorkerRedis,
-    concurrency: 1,
-    lockDuration: 60000,
-    limiter: {
-      max: 2,
-      duration: 1000,
     },
-  }
-);
+    {
+      connection: emailWorkerRedis,
+      concurrency: 1,
+      lockDuration: 60000,
+      stalledInterval: 60000,
+      drainDelay: 30, // Saves Upstash free-tier Redis commands when idle
+      limiter: {
+        max: 2,
+        duration: 1000,
+      },
+    }
+  );
 
-emailWorker.on("failed", (job, err) => {
-  console.error(`[EMAIL WORKER ERROR] Job ${job?.id} failed:`, err.message);
-});
+  emailWorker.on("failed", (job, err) => {
+    console.error(`[EMAIL WORKER ERROR] Job ${job?.id} failed:`, err.message);
+  });
+}
