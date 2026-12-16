@@ -17,26 +17,44 @@ redisConnection.on("error", (err) => {
 });
 
 // =============================================================================
-// ATOMIC INVENTORY SCRIPT (EVALSHA Managed by ioredis)
+// UNIFIED ATOMIC SCRIPT: IDEMPOTENCY GUARD + SEAT RESERVATION (EVALSHA)
 // =============================================================================
-const LUA_RESERVE_TICKET = `
+const LUA_RESERVE_TICKET_ATOMIC = `
   local seatKey = KEYS[1]
-  local seats = tonumber(redis.call('get', seatKey) or '-1')
+  local idempKey = KEYS[2]
+  local responsePayload = ARGV[1]
+  local ttlSeconds = tonumber(ARGV[2])
 
-  if seats == -1 then
-    return -2 -- Key not initialized
-  elseif seats > 0 then
-    redis.call('decr', seatKey)
-    return 1  -- Reserved successfully
-  else
-    return 0  -- Sold out
+  -- 1. Replay guard: return cached response immediately if this key already succeeded
+  if idempKey and idempKey ~= "" then
+    local cached = redis.call("GET", idempKey)
+    if cached then
+      return {2, cached}
+    end
   end
+
+  -- 2. Verify inventory exists and has seats remaining
+  local rawSeats = redis.call("GET", seatKey)
+  if not rawSeats then
+    return {-2, ""} -- Inventory not initialized in Redis
+  end
+
+  local seats = tonumber(rawSeats)
+  if not seats or seats <= 0 then
+    return {0, ""} -- Sold out (do not lock idempKey)
+  end
+
+  -- 3. Atomically decrement seat AND store idempotency response in one Redis tick
+  redis.call("DECR", seatKey)
+  if idempKey and idempKey ~= "" then
+    redis.call("SET", idempKey, responsePayload, "EX", ttlSeconds)
+  end
+
+  return {1, ""} -- Reserved successfully
 `;
 
-// Registers custom method: redisConnection.reserveTicket(seatKey)
-redisConnection.defineCommand("reserveTicket", {
-  numberOfKeys: 1,
-  lua: LUA_RESERVE_TICKET,
+// Registers redisConnection.reserveTicketAtomic(seatKey, idempKey, responsePayload, ttlSeconds)
+redisConnection.defineCommand("reserveTicketAtomic", {
+  numberOfKeys: 2,
+  lua: LUA_RESERVE_TICKET_ATOMIC,
 });
-
-export default redisConnection;

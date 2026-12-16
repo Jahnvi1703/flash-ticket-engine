@@ -31,7 +31,7 @@ export const ticketQueue = new Queue("flash-ticket-persistence", {
 // Only initialize the blocking Redis socket and Worker when RUN_WORKER !== "false"
 export let ticketWorker = null;
 
-if (process.env.RUN_WORKER !== "false") {
+if (process.env.RUN_WORKER === "true") {
   const workerRedis = new Redis(redisUrl, redisOptions);
   workerRedis.on("error", (err) =>
     console.error("[BULLMQ WORKER REDIS ERROR]", err.message)
@@ -89,12 +89,18 @@ if (process.env.RUN_WORKER !== "false") {
         );
       }
 
-      // 2. Dispatch asynchronous confirmation email without blocking
+    // 2. Dispatch asynchronous confirmation email (deduplicated per ticket job)
       try {
-        await emailQueue.add("booking-confirmation", {
-          email: userEmail,
-          eventName: savedEvent.name,
-        });
+        await emailQueue.add(
+          "booking-confirmation",
+          {
+            email: userEmail,
+            eventName: savedEvent.name,
+          },
+          {
+            jobId: `confirm-email-${String(job.id).replace(/:/g, "_")}`,
+          }
+        );
       } catch (emailErr) {
         console.error(
           `[EMAIL QUEUE ERROR] Could not dispatch email for ${userEmail}:`,

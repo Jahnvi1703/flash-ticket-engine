@@ -13,13 +13,12 @@ const redisOptions = {
   connectTimeout: 20000, // 20s
 };
 
-// Producer Queue always loads (used by API routes and ticketWorker to enqueue emails)
 export const emailQueue = new Queue("flash-email-notifications", {
   connection: redis,
   defaultJobOptions: {
     attempts: 3,
     backoff: { type: "exponential", delay: 2000 },
-    removeOnComplete: true,
+    removeOnComplete: { age: 3600, count: 1000 },
     removeOnFail: 50,
   },
 });
@@ -27,7 +26,7 @@ export const emailQueue = new Queue("flash-email-notifications", {
 // Only initialize the blocking Redis socket and Email Worker when RUN_WORKER !== "false"
 export let emailWorker = null;
 
-if (process.env.RUN_WORKER !== "false") {
+if (process.env.RUN_WORKER === "true") {
   const emailWorkerRedis = new Redis(redisUrl, redisOptions);
   emailWorkerRedis.on("error", (err) =>
     console.error("[EMAIL WORKER REDIS ERROR]", err.message)
@@ -71,14 +70,14 @@ if (process.env.RUN_WORKER !== "false") {
         }
       }
     },
-    {
+   {
       connection: emailWorkerRedis,
-      concurrency: 1,
+      concurrency: 5,
       lockDuration: 60000,
       stalledInterval: 60000,
-      drainDelay: 30, // Saves Upstash free-tier Redis commands when idle
+      drainDelay: 30,
       limiter: {
-        max: 2,
+        max: 20,        // Realistic provider throughput (25s drain vs 250s Redis delayed-set churn)
         duration: 1000,
       },
     }
