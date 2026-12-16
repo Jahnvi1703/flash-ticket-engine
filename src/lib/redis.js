@@ -58,3 +58,5 @@ redisConnection.defineCommand("reserveTicketAtomic", {
   numberOfKeys: 2,
   lua: LUA_RESERVE_TICKET_ATOMIC,
 });
+
+export default redisConnection;
